@@ -270,6 +270,28 @@
       .main-container { padding: 12px 12px 130px; }
       .brand-sub { display: none; }
       .hide-mobile { display: none !important; }
+      .topbar { padding: 8px 10px; gap: 6px; flex-wrap: nowrap; }
+      .brand-logo { width: 32px; height: 32px; font-size: 16px; border-radius: 9px; }
+      .brand-title { font-size: 14px; }
+      .topbar-right { gap: 4px; flex-shrink: 0; }
+      #cloudSyncBadge {
+        font-size: 10px;
+        padding: 3px 6px;
+        max-width: 105px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        flex-shrink: 0;
+      }
+      #btnForceSync {
+        padding: 4px 8px;
+        min-height: 30px;
+        font-size: 11px;
+      }
+      #btnThemeToggle {
+        min-width: 30px;
+        min-height: 30px;
+        padding: 4px;
+      }
     }
 
     /* =========================================================================
@@ -653,23 +675,6 @@
       border: 1px solid var(--border-strong);
       border-radius: 7px;
       padding: 2px 7px;
-    }
-    .price-inline input {
-      width: 64px;
-      background: transparent;
-      border: none;
-      outline: none;
-      text-align: right;
-      font-weight: 800;
-      font-size: 13px;
-      color: var(--amber);
-      padding: 3px 0;
-    }
-
-    .pay-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 6px;
     }
     .price-inline input {
       width: 64px;
@@ -1073,6 +1078,8 @@
       </nav>
 
       <div class="topbar-right">
+        <span class="badge badge-sky" id="cloudSyncBadge" title="Estado de sincronización con Firebase">⏳ Conectando...</span>
+        <button class="btn btn-sm" id="btnForceSync" title="Forzar sincronización con Firebase">↻ Sincronizar</button>
         <button class="btn btn-sm hide-mobile" id="btnExportJson" title="Respaldar datos en JSON">JSON ↓</button>
         <button class="btn btn-sm hide-mobile" id="btnImportJson" title="Restaurar respaldo JSON">JSON ↑</button>
         <input type="file" id="fileImportJson" accept=".json" style="display:none" />
@@ -1508,13 +1515,40 @@
   <div class="toast-stack" id="toastStack"></div>
 
   <!-- =========================================================================
-       APPLICATION SCRIPT (100% PURE VANILLA JS, ZERO EXTERNAL DEPENDENCIES)
+       APPLICATION SCRIPT (FIREBASE FIRESTORE REAL-TIME SYNC + LOCAL CACHE)
        ========================================================================= -->
-  <script>
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getFirestore, doc, getDoc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyCksQbOjYdUtocgbtWro5mnXBC8pMQHKLs",
+      authDomain: "stockflow-a32ef.firebaseapp.com",
+      projectId: "stockflow-a32ef",
+      storageBucket: "stockflow-a32ef.firebasestorage.app",
+      messagingSenderId: "951420732918",
+      appId: "1:951420732918:web:f934403bd24e13fb3e33d7",
+      measurementId: "G-QPJEWX1RVD"
+    };
+
+    const firebaseApp = initializeApp(firebaseConfig);
+    const db = getFirestore(firebaseApp);
+    const storeDocRef = doc(db, "stockfast_stores", "default_store");
+
     (() => {
       'use strict';
 
       const STORAGE_KEY = 'stockfast_pos_v1';
+      let cloudSyncTimer = null;
+      let isApplyingRemote = false;
+      let hasLoadedFromCloud = false;
+
+      function setSyncStatus(text, cls = 'badge-sky') {
+        const el = document.getElementById('cloudSyncBadge');
+        if (!el) return;
+        el.textContent = text;
+        el.className = `badge ${cls}`;
+      }
 
       /* =======================================================================
          1. INITIAL DATA (12 PRELOADED PRODUCTS + 2 EXAMPLE COMBOS)
@@ -1617,12 +1651,94 @@
         }
       }
 
+      async function pushStateToCloudNow() {
+        try {
+          setSyncStatus('🔄 Guardando...', 'badge-amber');
+          await setDoc(storeDocRef, {
+            products: state.products,
+            combos: state.combos,
+            sales: state.sales,
+            theme: state.theme,
+            updatedAt: Date.now()
+          }, { merge: true });
+          setSyncStatus('☁️ Nube OK', 'badge-emerald');
+          return true;
+        } catch (err) {
+          console.error('Error sincronizando con Firebase:', err);
+          setSyncStatus('⚠️ Sin nube', 'badge-rose');
+          showToast('Error guardando en Firebase: revisa reglas o conexión.', 'danger');
+          return false;
+        }
+      }
+
       function saveState() {
         try {
           localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
         } catch (err) {
-          showToast('Espacio de almacenamiento lleno. Quita alguna foto pesada.', 'warn');
+          showToast('Espacio de almacenamiento local lleno. Quita alguna foto pesada.', 'warn');
         }
+
+        if (isApplyingRemote || !hasLoadedFromCloud) return;
+        setSyncStatus('🔄 Sincronizando...', 'badge-amber');
+        clearTimeout(cloudSyncTimer);
+        cloudSyncTimer = setTimeout(() => {
+          pushStateToCloudNow();
+        }, 300);
+      }
+
+      async function initFirebaseRealtimeSync() {
+        setSyncStatus('⏳ Conectando...', 'badge-sky');
+        try {
+          const initialSnap = await getDoc(storeDocRef);
+          if (initialSnap.exists()) {
+            const data = initialSnap.data();
+            isApplyingRemote = true;
+            try {
+              if (Array.isArray(data.products)) state.products = data.products;
+              if (Array.isArray(data.combos)) state.combos = data.combos;
+              if (Array.isArray(data.sales)) state.sales = data.sales;
+              if (data.theme === 'dark' || data.theme === 'light') state.theme = data.theme;
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+              renderAll();
+            } finally {
+              isApplyingRemote = false;
+            }
+            hasLoadedFromCloud = true;
+            setSyncStatus('☁️ Nube OK', 'badge-emerald');
+          } else {
+            hasLoadedFromCloud = true;
+            await pushStateToCloudNow();
+          }
+        } catch (err) {
+          console.error('Error leyendo estado inicial de Firestore:', err);
+          hasLoadedFromCloud = true;
+          setSyncStatus('⚠️ Error nube', 'badge-rose');
+          showToast('No se pudo leer Firebase. Revisa las reglas de Firestore.', 'warn');
+        }
+
+        onSnapshot(
+          storeDocRef,
+          (snap) => {
+            if (!snap.exists() || snap.metadata.hasPendingWrites) return;
+            const data = snap.data();
+            isApplyingRemote = true;
+            try {
+              if (Array.isArray(data.products)) state.products = data.products;
+              if (Array.isArray(data.combos)) state.combos = data.combos;
+              if (Array.isArray(data.sales)) state.sales = data.sales;
+              if (data.theme === 'dark' || data.theme === 'light') state.theme = data.theme;
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+              renderAll();
+              setSyncStatus('☁️ Nube OK', 'badge-emerald');
+            } finally {
+              isApplyingRemote = false;
+            }
+          },
+          (err) => {
+            console.error('Error escuchando Firestore:', err);
+            setSyncStatus('⚠️ Permisos/Red', 'badge-rose');
+          }
+        );
       }
 
       /* =======================================================================
@@ -2404,8 +2520,8 @@
 
         let totalUnitsOut = 0;
         const payTotals = { Efectivo: 0, QR: 0 };
-        const skuStats = {};   // productId -> { sku, name, directUnits, comboUnits, totalUnits, revenue }
-        const comboStats = {}; // comboId -> { code, name, count, revenue }
+        const skuStats = {};
+        const comboStats = {};
 
         sales.forEach(s => {
           if (Array.isArray(s.items) && s.items.some(i => i.paymentMethod)) {
@@ -2438,7 +2554,6 @@
                 if (!skuStats[c.productId]) skuStats[c.productId] = { sku: c.sku, name: c.name, directUnits: 0, comboUnits: 0, totalUnits: 0, revenue: 0 };
                 skuStats[c.productId].comboUnits += c.totalQty;
                 skuStats[c.productId].totalUnits += c.totalQty;
-                // Proportional revenue attribution for combo components
                 skuStats[c.productId].revenue += (it.unitPrice * it.qty) * (c.totalQty / compSumQty);
               });
             }
@@ -2509,7 +2624,7 @@
           return `
             <div style="display:flex; flex-direction:column; gap:4px;">
               <div class="row-between small">
-                <span class="bold">${m === 'Efectivo' ? '💵 ' : m === 'QR' ? '📱 ' : '🏦 '}${m}</span>
+                <span class="bold">${m === 'Efectivo' ? '💵 ' : '📱 '}${m}</span>
                 <span class="tabular bold">Bs ${fmt(amt)} <span class="muted">(${fmt(pct, 0)}%)</span></span>
               </div>
               <div class="bar-track"><div class="bar-fill" style="width:${pct}%; background:${payColors[m]};"></div></div>
@@ -2618,7 +2733,6 @@
       async function unzipEntries(arrayBuffer) {
         const view = new DataView(arrayBuffer);
         const bytes = new Uint8Array(arrayBuffer);
-        // Find End of Central Directory (0x06054b50)
         let eocdOffset = -1;
         for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
           if (view.getUint32(i, true) === 0x06054b50) { eocdOffset = i; break; }
@@ -2669,7 +2783,6 @@
         const entries = await unzipEntries(arrayBuffer);
         const parser = new DOMParser();
 
-        // Shared strings
         const sharedStrings = [];
         if (entries['xl/sharedStrings.xml']) {
           const ssDoc = parser.parseFromString(entries['xl/sharedStrings.xml'], 'application/xml');
@@ -2721,7 +2834,6 @@
           showToast('El archivo no tiene suficientes filas para importar.', 'warn');
           return;
         }
-        // Auto-detect header row (first row with >= 2 non-empty text cells)
         let headerRowIdx = 0;
         for (let i = 0; i < Math.min(5, rawRows.length - 1); i++) {
           const nonEmpty = rawRows[i].filter(c => c !== '').length;
@@ -3004,6 +3116,12 @@
           applyTheme();
         });
 
+        // Force Sync button
+        document.getElementById('btnForceSync').addEventListener('click', async () => {
+          const ok = await pushStateToCloudNow();
+          if (ok) showToast('☁️ Datos guardados y sincronizados con Firebase.', 'success');
+        });
+
         // JSON Backup & Restore
         document.getElementById('btnExportJson').addEventListener('click', () => {
           const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
@@ -3062,7 +3180,6 @@
         }
 
         document.getElementById('sellCatalogGrid').addEventListener('click', e => {
-          // 1. Instant 1-unit sale button on card
           const instantBtn = e.target.closest('[data-instant-sell]');
           if (instantBtn) {
             e.stopPropagation();
@@ -3081,7 +3198,6 @@
             return;
           }
 
-          // 2. Card +/- stepper buttons
           const stepBtn = e.target.closest('[data-card-step]');
           if (stepBtn) {
             e.stopPropagation();
@@ -3091,13 +3207,11 @@
 
           if (e.target.closest('[data-stop-card]')) return;
 
-          // 3. Clicking card adds 1 unit to active Order
           const card = e.target.closest('.pos-card');
           if (!card || card.classList.contains('out')) return;
           adjustOrderItemQty(card.dataset.sellKind, card.dataset.sellId, 1);
         });
 
-        // Delegate Order events for both desktop and mobile mounts
         const handleOrderClick = e => {
           const rem = e.target.closest('[data-order-rem]');
           if (rem) { ui.orderItems.splice(Number(rem.dataset.orderRem), 1); renderSellTab(); return; }
@@ -3143,7 +3257,6 @@
             if (ui.orderItems[idx]) {
               const raw = e.target.value;
               ui.orderItems[idx].customPrice = raw === '' ? null : Math.max(0, Number(raw) || 0);
-              // Keep twin input (desktop/mobile) synchronized
               document.querySelectorAll(`[data-order-price-idx="${idx}"]`).forEach(inp => {
                 if (inp !== e.target) inp.value = raw;
               });
@@ -3376,7 +3489,6 @@
           const existing = ui.comboDraftItems.find(i => i.productId === pid);
           if (existing) existing.qty += qty;
           else ui.comboDraftItems.push({ productId: pid, qty });
-          // Suggest combo price automatically if still 0
           if ((Number(document.getElementById('cPrice').value) || 0) === 0) {
             const m = getComboMetrics({ price: 0, items: ui.comboDraftItems });
             document.getElementById('cPrice').value = Math.round(m.sumPrice * 0.90);
@@ -3443,6 +3555,7 @@
 
       bindEvents();
       renderAll();
+      initFirebaseRealtimeSync();
     })();
   </script>
 </body>
